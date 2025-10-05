@@ -1,0 +1,16 @@
+server:
+  port: 8082
+
+spring.cloud.stream:
+  function:
+    definition: orderConsumer;supplier
+  bindings:
+    orderConsumer-in-0:
+      destination: order-created
+      group: payment-service-group
+    supplier-out-0:
+      destination: payment-processed
+  kafka:
+    binder:
+      brokers: localhost:9092
+      replication-factor: 1

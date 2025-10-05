@@ -2,12 +2,20 @@ server:
   port: 8080
 spring.cloud.stream:
   function:
-    definition: supplier;consumer
+    definition: supplier;paymentConsumer;inventoryConsumer
   bindings:
     supplier-out-0:
       destination: order-created
-    consumer-in-0:
-      destination: order-updated
+    paymentConsumer-in-0:
+      destination: payment-processed
+      group: order-service-group
+    inventoryConsumer-in-0:
+      destination: inventory-processed
+      group: order-service-group
+  kafka:
+    binder:
+      brokers: localhost:9092
+      replication-factor: 1
 ---
 spring:
   jpa:

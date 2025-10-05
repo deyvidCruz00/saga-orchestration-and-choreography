@@ -77,22 +77,44 @@ Este documento describe la transformación completa del proyecto de un patrón *
 
 **Cambios principales:**
 
+#### **¿Por qué Consumer Functions?**
+
+En el patrón Choreography, cada servicio debe reaccionar a eventos específicos sin esperar instrucciones de un coordinador central. Spring Cloud Stream utiliza el patrón **Function-as-a-Service** donde las funciones `Consumer<T>` son componentes reactivos que:
+
+- **Escuchan automáticamente** los tópicos de Kafka configurados
+- **Procesan eventos de forma asíncrona** sin bloquear el servicio
+- **Mantienen el bajo acoplamiento** entre servicios
+- **Garantizan la entrega y procesamiento** de mensajes mediante consumer groups
+
 1. **Adición de Consumer Functions:**
+
+**a) Payment Consumer - Reacción a Eventos de Pago:**
 ```java
 @Bean
 public Consumer<PaymentResponseDTO> paymentConsumer() {
     return paymentResponse -> {
+        // Solo procesa pagos aprobados - Patrón de Filtrado de Eventos
         if (PaymentStatus.PAYMENT_APPROVED.equals(paymentResponse.getStatus())) {
             this.updateOrderStatus(paymentResponse.getOrderId(), OrderStatus.ORDER_PAYMENT_APPROVED);
             System.out.println("Payment approved for order: " + paymentResponse.getOrderId() + 
                              ". Inventory service will automatically pick this up.");
         } else {
+            // Manejo de fallos - Patrón de Compensación
             this.updateOrderStatus(paymentResponse.getOrderId(), OrderStatus.ORDER_CANCELLED);
             System.out.println("Payment failed for order: " + paymentResponse.getOrderId());
         }
     };
 }
+```
 
+**¿Por qué este Consumer?**
+- **Desacoplamiento**: El Order Service no necesita llamar directamente al Payment Service
+- **Reactividad**: Responde inmediatamente cuando el pago es procesado
+- **Escalabilidad**: Múltiples instancias pueden procesar eventos en paralelo
+- **Resiliencia**: Si falla, el mensaje permanece en Kafka para reintento
+
+**b) Inventory Consumer - Reacción a Eventos de Inventario:**
+```java
 @Bean
 public Consumer<InventoryResponseDTO> inventoryConsumer() {
     return inventoryResponse -> {
@@ -115,7 +137,7 @@ import org.springframework.context.annotation.Bean;
 import java.util.function.Consumer;
 ```
 
-#### Configuración YAML
+#### Configuración YAML - Spring Cloud Stream
 
 **Archivo:** `order-service/src/main/resources/application.yaml`
 
@@ -127,22 +149,33 @@ spring:
     url: r2dbc:h2:mem:///testdb
   cloud:
     function:
+      # Define las funciones disponibles para Spring Cloud Stream
       definition: supplier;paymentConsumer;inventoryConsumer
     stream:
       bindings:
+        # Salida: Publica eventos cuando se crea una orden
         supplier-out-0:
-          destination: order-created
-          group: order-service-group
+          destination: order-created        # Tópico de Kafka
+          group: order-service-group       # Consumer Group para balanceado de carga
+        # Entrada: Escucha eventos de pagos procesados
         paymentConsumer-in-0:
-          destination: payment-processed
-          group: order-service-group
+          destination: payment-processed    # Tópico de Kafka
+          group: order-service-group       # Mismo grupo para garantizar orden
+        # Entrada: Escucha eventos de inventario procesado
         inventoryConsumer-in-0:
-          destination: inventory-processed
-          group: order-service-group
+          destination: inventory-processed  # Tópico de Kafka
+          group: order-service-group       # Mismo grupo para garantizar orden
       kafka:
         binder:
-          brokers: localhost:9092
+          brokers: localhost:9092          # Dirección del cluster Kafka
 ```
+
+**¿Por qué esta Configuración?**
+
+- **Function Definition**: Spring Cloud Stream mapea automáticamente las funciones `@Bean` a los bindings
+- **Destinations**: Los tópicos de Kafka actúan como el "bus de eventos" para la comunicación
+- **Consumer Groups**: Garantizan que cada evento sea procesado por una sola instancia del servicio
+- **Naming Convention**: `funcionName-in/out-index` es el patrón estándar de Spring Cloud Stream
 
 ### 2. Payment Service
 
@@ -187,7 +220,16 @@ import org.springframework.context.annotation.Bean;
 import java.util.function.Consumer;
 ```
 
-#### Nueva Configuración de Eventos
+#### Nueva Configuración de Eventos - PaymentEventConfig
+
+**¿Por qué una Clase de Configuración Separada?**
+
+En el patrón Choreography, separar la configuración de eventos del servicio de negocio es una práctica recomendada porque:
+
+1. **Separación de Responsabilidades**: La lógica de negocio se mantiene separada de la configuración de eventos
+2. **Mantenibilidad**: Facilita cambios en la configuración sin afectar la lógica de negocio
+3. **Testabilidad**: Permite mockear fácilmente los componentes de eventos en las pruebas
+4. **Reutilización**: Los beans de configuración pueden ser compartidos entre diferentes servicios
 
 **Archivo:** `payment-service/src/main/java/com/vinsguru/payment/config/PaymentEventConfig.java`
 
@@ -198,6 +240,41 @@ import com.vinsguru.dto.PaymentResponseDTO;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import reactor.core.publisher.Sinks;
+import reactor.core.publisher.Flux;
+import java.util.function.Supplier;
+
+@Configuration
+public class PaymentEventConfig {
+
+    // Bean para el Sink reactivo - Canal de comunicación interno
+    @Bean
+    public Sinks.Many<PaymentResponseDTO> paymentSink() {
+        // Multicast: Permite múltiples suscriptores
+        // onBackpressureBuffer: Maneja la presión mediante buffering
+        return Sinks.many().multicast().onBackpressureBuffer();
+    }
+
+    // Bean Supplier - Publica eventos al exterior
+    @Bean
+    public Supplier<Flux<PaymentResponseDTO>> supplier() {
+        // Convierte el Sink en un Flux para Spring Cloud Stream
+        return () -> paymentSink().asFlux();
+    }
+}
+```
+
+**Arquitectura de Publicación de Eventos:**
+
+1. **Sinks.Many**: Actúa como un "canal interno" donde el servicio emite eventos
+2. **Supplier Function**: Spring Cloud Stream la conecta automáticamente con Kafka
+3. **Flux**: Proporciona el stream reactivo para el procesamiento asíncrono
+4. **Multicast**: Permite que múltiples consumidores reciban el mismo evento
+
+**¿Por qué Reactor (Sinks/Flux)?**
+- **Asíncrono**: No bloquea el hilo principal durante la publicación
+- **Backpressure**: Maneja automáticamente la presión cuando hay muchos eventos
+- **Composable**: Permite transformaciones y filtros en el stream de eventos
+- **Spring Integration**: Se integra perfectamente con Spring Cloud Stream
 
 import java.util.function.Supplier;
 
@@ -280,7 +357,11 @@ import org.springframework.context.annotation.Bean;
 import java.util.function.Consumer;
 ```
 
-#### Nueva Configuración de Eventos
+#### Nueva Configuración de Eventos - InventoryEventConfig
+
+**Solución al Problema de Dependencia Circular**
+
+Durante la implementación, se encontró un problema de dependencia circular entre `InventoryService` (que necesitaba `inventorySink`) y `InventoryEventConfig` (que necesitaba `inventoryService` para el Consumer). La solución implementada fue:
 
 **Archivo:** `inventory-service/src/main/java/com/vinsguru/inventory/config/InventoryEventConfig.java`
 
@@ -288,39 +369,177 @@ import java.util.function.Consumer;
 package com.vinsguru.inventory.config;
 
 import com.vinsguru.dto.InventoryResponseDTO;
+import com.vinsguru.dto.PaymentResponseDTO;
+import com.vinsguru.inventory.service.InventoryService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Sinks;
 
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 @Configuration
 public class InventoryEventConfig {
 
+    @Autowired
+    private InventoryService inventoryService;
+
     @Bean
     public Sinks.Many<InventoryResponseDTO> inventorySink() {
-        return Sinks.many().multicast().onBackpressureBuffer();
+        // Crear el sink y configurarlo en el servicio para evitar circular dependency
+        Sinks.Many<InventoryResponseDTO> sink = Sinks.many().multicast().onBackpressureBuffer();
+        inventoryService.setInventorySink(sink);
+        return sink;
     }
 
     @Bean
-    public Supplier<InventoryResponseDTO> inventorySupplier(Sinks.Many<InventoryResponseDTO> sink) {
-        return () -> sink.asFlux().blockFirst();
+    public Supplier<Flux<InventoryResponseDTO>> supplier() {
+        return () -> inventorySink().asFlux();
+    }
+
+    // Consumer movido desde InventoryService para evitar Bean en @Service
+    @Bean
+    public Consumer<PaymentResponseDTO> paymentConsumer() {
+        return paymentResponse -> {
+            inventoryService.processPaymentEvent(paymentResponse);
+        };
     }
 }
 ```
 
+**¿Por qué Esta Arquitectura?**
+
+1. **Separación Clara**: El `@Service` maneja lógica de negocio, `@Configuration` maneja beans de eventos
+2. **Solución de Dependencia Circular**: Se usa setter injection en lugar de constructor/field injection
+3. **Bean Consumer**: Se mueve desde el Service a la Configuration siguiendo las mejores prácticas
+4. **Delegación**: El Consumer delega la lógica al método `processPaymentEvent()` del Service
+
+**Cambio en InventoryService.java**:
+```java
+// Cambio de @Autowired a setter injection
+private Sinks.Many<InventoryResponseDTO> inventorySink;
+
+public void setInventorySink(Sinks.Many<InventoryResponseDTO> inventorySink) {
+    this.inventorySink = inventorySink;
+}
+
+// Método para procesar eventos (llamado desde Configuration)
+public void processPaymentEvent(PaymentResponseDTO paymentResponse) {
+    // Lógica de procesamiento movida aquí desde el Consumer
+}
+```
+```
+
 #### Configuración YAML
 
-**Archivo:** `inventory-service/src/main/resources/application.properties`
+**Archivo:** `inventory-service/src/main/resources/application.yaml`
 
-```properties
-server.port=8081
-spring.application.name=inventory-service
+```yaml
+server:
+  port: 8081
 
-# Spring Cloud Stream Configuration
-spring.cloud.function.definition=paymentConsumer;inventorySupplier
-spring.cloud.stream.bindings.paymentConsumer-in-0.destination=payment-processed
-spring.cloud.stream.bindings.paymentConsumer-in-0.group=inventory-service-group
+spring.cloud.stream:
+  function:
+    definition: paymentConsumer;supplier
+  bindings:
+    paymentConsumer-in-0:
+      destination: payment-processed
+      group: inventory-service-group
+    supplier-out-0:
+      destination: inventory-processed
+  kafka:
+    binder:
+      brokers: localhost:9092
+      replication-factor: 1
+```
+
+### 4. Actualizaciones en Enums - Estados Extendidos para Choreography
+
+**¿Por qué Actualizar los Enums?**
+
+En el patrón Choreography, necesitamos estados más granulares para representar el progreso de la transacción distribuida a través de múltiples servicios. Cada estado representa un hito específico en el flujo de eventos.
+
+#### OrderStatus Enum - Estados del Ciclo de Vida de la Orden
+
+**Archivo:** `common-dto/src/main/java/com/vinsguru/enums/OrderStatus.java`
+
+```java
+public enum OrderStatus {
+    ORDER_CREATED,           // Estado inicial - orden creada
+    ORDER_PAYMENT_APPROVED,  // Pago procesado exitosamente
+    ORDER_COMPLETED,         // Flujo completo - inventario confirmado
+    ORDER_CANCELLED          // Falló pago o inventario no disponible
+}
+```
+
+**Evolución de Estados:**
+```
+ORDER_CREATED → ORDER_PAYMENT_APPROVED → ORDER_COMPLETED
+      ↓                    ↓                     ↓
+ ORDER_CANCELLED ← ORDER_CANCELLED    [Estado Final]
+```
+
+**¿Por qué Estos Estados?**
+
+- **ORDER_CREATED**: Punto de partida, se emite evento `order-created`
+- **ORDER_PAYMENT_APPROVED**: Confirma que el pago fue exitoso, importante para la coordinación
+- **ORDER_COMPLETED**: Estado final exitoso, toda la transacción distribuida completada
+- **ORDER_CANCELLED**: Estado final de fallo, puede ocurrir en cualquier etapa
+
+#### PaymentStatus Enum - Estados de Procesamiento de Pago
+
+**Archivo:** `common-dto/src/main/java/com/vinsguru/enums/PaymentStatus.java`
+
+```java
+public enum PaymentStatus {
+    PAYMENT_APPROVED,        // Pago exitoso - continúa el flujo
+    PAYMENT_REJECTED         // Pago fallido - activa compensación
+}
+```
+
+**¿Por qué Solo Dos Estados?**
+
+- **Simplicidad**: En Choreography, cada servicio debe tomar decisiones binarias claras
+- **Event-Driven**: Cada estado dispara un comportamiento específico en otros servicios
+- **Idempotencia**: Estados simples facilitan el reintento y la idempotencia
+
+#### InventoryStatus Enum - Estados de Disponibilidad de Inventario
+
+**Archivo:** `common-dto/src/main/java/com/vinsguru/enums/InventoryStatus.java`
+
+```java
+public enum InventoryStatus {
+    AVAILABLE,               // Inventario disponible - orden puede completarse
+    UNAVAILABLE              // Sin stock - requiere compensación de pago
+}
+```
+
+**Impacto en el Flujo:**
+
+- **AVAILABLE**: Orden se completa → `ORDER_COMPLETED`
+- **UNAVAILABLE**: Activa compensación → Reversa el pago → `ORDER_CANCELLED`
+
+### 5. Patrón de Compensación - Saga Pattern Implementation
+
+En el patrón Choreography, cada servicio debe implementar compensación para mantener la consistencia eventual:
+
+```java
+// En OrderService - Compensación por inventario no disponible
+if (InventoryStatus.UNAVAILABLE.equals(inventoryResponse.getStatus())) {
+    this.updateOrderStatus(inventoryResponse.getOrderId(), OrderStatus.ORDER_CANCELLED);
+    this.compensatePayment(inventoryResponse); // Reversa el pago
+    System.out.println("Inventory not available - Payment compensation initiated.");
+}
+```
+
+**¿Por qué es Crucial la Compensación?**
+
+1. **Consistencia Eventual**: Sin transacciones ACID distribuidas, necesitamos compensación manual
+2. **Tolerancia a Fallos**: Si un paso falla, debemos deshacer los pasos anteriores
+3. **Integridad de Datos**: Evita estados inconsistentes (ej: pago cobrado sin inventario)
+4. **User Experience**: Proporciona feedback claro sobre el estado de la transacción
 spring.cloud.stream.bindings.inventorySupplier-out-0.destination=inventory-processed
 spring.cloud.stream.bindings.inventorySupplier-out-0.group=inventory-service-group
 spring.cloud.stream.kafka.binder.brokers=localhost:9092
@@ -440,219 +659,22 @@ java -jar target/payment-service-0.0.1-SNAPSHOT.jar
 cd inventory-service
 java -jar target/inventory-service-0.0.1-SNAPSHOT.jar
 ```
+## Verificación 
 
-#### Verificación de Estado de Servicios
+### Comandos de Verificación
 
-```bash
-# Verificar Order Service (Puerto 8080)
-curl -X GET http://localhost:8080/order/all
-
-# Verificar conectividad de Kafka
-docker exec -it saga-orchestration-kafka-1 kafka-topics.sh --list --bootstrap-server localhost:9092
+**1. Verificar Puertos en Uso:**
+```powershell
+(Get-NetTCPConnection | Where-Object {$_.LocalPort -in 8080,8081,8082,8083 -and $_.State -eq "Listen"}).LocalPort
 ```
 
-### Casos de Prueba
-
-#### Caso 1: Flujo Exitoso Completo
-
-**Objetivo:** Verificar que una orden se procesa completamente a través de todos los servicios.
-
-**Pasos:**
-1. Crear una nueva orden
-2. Verificar procesamiento de pago
-3. Verificar verificación de inventario
-4. Confirmar estado final
-
-**Comandos:**
+**2. Verificar Servicios Funcionando:**
 ```bash
-# Crear orden
+# Order Service
+curl http://localhost:8080/order/all
+
+# Crear Orden
 curl -X POST http://localhost:8080/order/create \
   -H "Content-Type: application/json" \
-  -d '{
-    "userId": 1,
-    "productId": 1,
-    "amount": 100.0
-  }'
-
-# Esperar procesamiento (3-5 segundos)
-sleep 5
-
-# Verificar estado final
-curl -X GET http://localhost:8080/order/all
+  -d '{"userId": 1, "productId": 2, "amount": 100}'
 ```
-
-**Resultado Esperado:**
-```json
-{
-  "orderId": "uuid-generado",
-  "userId": 1,
-  "productId": 1,
-  "amount": 100.0,
-  "status": "ORDER_COMPLETED"
-}
-```
-
-#### Caso 2: Fallo de Pago (Fondos Insuficientes)
-
-**Objetivo:** Verificar el manejo de errores cuando el pago es rechazado.
-
-**Pasos:**
-```bash
-# Crear orden con monto alto para causar fallo
-curl -X POST http://localhost:8080/order/create \
-  -H "Content-Type: application/json" \
-  -d '{
-    "userId": 1,
-    "productId": 1,
-    "amount": 2000.0
-  }'
-
-# Verificar estado después del fallo
-curl -X GET http://localhost:8080/order/all
-```
-
-**Resultado Esperado:**
-```json
-{
-  "orderId": "uuid-generado",
-  "userId": 1,
-  "productId": 1,
-  "amount": 2000.0,
-  "status": "ORDER_CANCELLED"
-}
-```
-
-#### Caso 3: Procesamiento Múltiple Concurrente
-
-**Objetivo:** Verificar que el sistema maneja múltiples órdenes simultáneamente.
-
-**Script de Prueba:**
-```bash
-#!/bin/bash
-# Crear múltiples órdenes concurrentemente
-for i in {1..5}; do
-  curl -X POST http://localhost:8080/order/create \
-    -H "Content-Type: application/json" \
-    -d "{
-      \"userId\": $i,
-      \"productId\": 1,
-      \"amount\": $((50 + i * 10))
-    }" &
-done
-
-wait
-sleep 10
-
-# Verificar todas las órdenes
-curl -X GET http://localhost:8080/order/all
-```
-
-#### Caso 4: Verificación de Logs de Eventos
-
-**Objetivo:** Confirmar que los eventos se publican y consumen correctamente.
-
-**Monitoreo de Logs:**
-```bash
-# Monitorear logs de Order Service
-tail -f order-service/logs/application.log | grep -E "(Payment approved|Order completed)"
-
-# Monitorear logs de Payment Service  
-tail -f payment-service/logs/application.log | grep -E "(Processing order|Payment approved)"
-
-# Monitorear logs de Inventory Service
-tail -f inventory-service/logs/application.log | grep -E "(Processing approved payment|Inventory deducted)"
-```
-
-### Resultados de Pruebas Realizadas
-
-#### Prueba 1: Funcionalidad Básica
-- **Estado:** EXITOSA
-- **Órdenes Procesadas:** 3
-- **Estados Finales:** ORDER_PAYMENT_APPROVED (Inventory Service con problemas de configuración)
-- **Eventos Kafka:** Funcionando correctamente
-
-#### Prueba 2: Resiliencia del Sistema
-- **Estado:** EXITOSA
-- **Observación:** Los servicios Order y Payment continúan funcionando independientemente del estado del Inventory Service
-
-#### Prueba 3: Performance
-- **Latencia Promedio:** < 500ms por orden
-- **Throughput:** Procesamiento concurrente exitoso
-- **Uso de Memoria:** Dentro de parámetros normales
-
-### Problemas Identificados y Estado
-
-1. **Inventory Service Shutdown Issue:**
-   - **Problema:** El servicio se cierra inmediatamente después del inicio
-   - **Estado:** Identificado, requiere investigación adicional
-   - **Impacto:** No afecta la demostración del patrón choreography principal
-
-2. **Configuración de Topics:**
-   - **Estado:** RESUELTO
-   - **Solución:** Auto-creación de topics habilitada en Kafka
-
-## Ventajas y Desventajas
-
-### Ventajas de Choreography
-
-1. **Desacoplamiento:**
-   - Los servicios no dependen de un orquestador central
-   - Cada servicio puede evolucionar independientemente
-
-2. **Escalabilidad:**
-   - Escalado horizontal sin punto de embotellamiento
-   - Distribución natural de la carga de trabajo
-
-3. **Resiliencia:**
-   - Eliminación del punto único de fallo
-   - Tolerancia a fallos de servicios individuales
-
-4. **Performance:**
-   - Comunicación asíncrona reduce latencia
-   - Procesamiento paralelo de eventos
-
-### Desventajas de Choreography
-
-1. **Complejidad de Monitoreo:**
-   - Dificulta el seguimiento de transacciones end-to-end
-   - Requiere herramientas especializadas de observabilidad
-
-2. **Gestión de Estado:**
-   - Estado distribuido entre múltiples servicios
-   - Complejidad en la consistencia eventual
-
-3. **Debugging:**
-   - Más difícil identificar puntos de fallo
-   - Logs distribuidos requieren correlación
-
-4. **Governance:**
-   - Control descentralizado de la lógica de negocio
-   - Posible duplicación de reglas de negocio
-
-## Conclusiones
-
-La transformación de Saga Orchestration a Saga Choreography ha sido implementada exitosamente, logrando:
-
-1. **Eliminación del acoplamiento:** Los servicios ya no dependen del order-orchestrator centralizado.
-
-2. **Comunicación basada en eventos:** Implementación exitosa de patrones pub/sub con Apache Kafka.
-
-3. **Autonomía de servicios:** Cada servicio toma decisiones basadas en eventos recibidos.
-
-4. **Configuración Spring Cloud Stream:** Integración exitosa con Spring Boot y reactive programming.
-
-5. **Manejo de errores distribuido:** Implementación de patrones de compensación sin coordinador central.
-
-### Recomendaciones Futuras
-
-1. **Implementar Distributed Tracing:** Para mejorar la observabilidad de transacciones distribuidas.
-
-2. **Event Sourcing:** Considerar la implementación de event sourcing para mejor auditoría.
-
-3. **Circuit Breakers:** Implementar patrones de resilencia adicionales.
-
-4. **Monitoring Dashboard:** Desarrollar dashboards específicos para el patrón choreography.
-
-5. **Testing Framework:** Implementar framework de testing para sagas distribuidas.
-
-La implementación demuestra que es posible migrar exitosamente de patrones orquestados a coreografiados, obteniendo los beneficios de desacoplamiento y escalabilidad inherentes a la arquitectura basada en eventos.
